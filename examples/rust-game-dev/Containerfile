@@ -1,0 +1,94 @@
+# rust-game-dev: Rust + Bevy, headless rendering, Chromium for the wasm builds.
+# Extends the agentbox base image (agents, zsh and shell tools are already there).
+# Build context is this settings folder only: nothing the agent edits reaches the build.
+ARG BASE=localhost/agentbox-base:latest
+FROM $BASE
+
+USER root
+ARG RUST_VERSION=1.99.0
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        # build tools
+        build-essential \
+        mold \
+        pkg-config \
+        # Bevy build dependencies (audio, input, windowing)
+        libasound2-dev \
+        libudev-dev \
+        libwayland-dev \
+        libx11-dev \
+        libxcursor-dev \
+        libxi-dev \
+        libxkbcommon-dev \
+        libxkbcommon-x11-0 \
+        libxrandr-dev \
+        # Headless rendering: virtual X display + CPU Vulkan driver (llvmpipe)
+        libvulkan1 \
+        mesa-vulkan-drivers \
+        xauth \
+        xvfb \
+        ffmpeg \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+# Agent conveniences: process control, timing and image comparison
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        # GNU /usr/bin/time: wall time and peak memory for builds and runs
+        time \
+        # arithmetic in shell scripts (timing calculations)
+        bc \
+        # side-by-side montages and pixel diffs of captures (compare -metric AE a.png b.png diff.png)
+        imagemagick \
+        # Pillow for image analysis beyond ImageMagick
+        python3-pil \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+# A headless browser and a JavaScript runtime, to try browser builds of games.
+# Chromium loads the wasm builds (WebGL2 on SwiftShader, on the CPU), screenshots
+# pages and logs their console; Node.js drives it over the DevTools protocol (its built-in
+# WebSocket, no npm packages) and runs small JS checks
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        chromium \
+        nodejs \
+        # fonts for Chromium's text (without any, pages render empty boxes)
+        fonts-dejavu-core \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+# mold links Bevy much faster. Its package ships an `ld` here for exactly this:
+# first on PATH, the compiler driver picks it over the system linker.
+ENV PATH="/usr/libexec/mold:${PATH}"
+
+# Rust toolchain lives in /opt, owned by root: the agent can use it but not change it.
+# CARGO_HOME is an ARG, not an ENV: it points the installs below at /opt/cargo but is
+# not saved in the image, so at runtime cargo uses its default ~/.cargo (a volume),
+# which then only holds the crate download cache.
+ENV RUSTUP_HOME=/opt/rustup
+ENV PATH="/opt/cargo/bin:${PATH}"
+ARG CARGO_HOME=/opt/cargo
+# Auto-self-update is off: rustup is pinned by the image, and its update check fails
+# whenever CARGO_HOME is not /opt/cargo.
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --no-modify-path --profile minimal \
+        --default-toolchain $RUST_VERSION -c clippy,rustfmt,rust-src,rust-analyzer \
+    && rustup set auto-self-update disable \
+    && chmod -R a+rX /opt/rustup /opt/cargo
+
+# Web builds: the wasm target, plus wasm-bindgen-cli to generate the JavaScript glue.
+# The CLI version must exactly match the wasm-bindgen crate in Cargo.lock (0.2.129 for
+# Bevy 0.19.1); bump the two together.
+ARG WASM_BINDGEN_VERSION=0.2.129
+RUN rustup target add wasm32-unknown-unknown \
+    && cargo install --locked wasm-bindgen-cli --version $WASM_BINDGEN_VERSION \
+    && rm -rf /opt/cargo/registry /opt/cargo/git \
+    && chmod -R a+rX /opt/rustup /opt/cargo
+
+# Build output on a per-project volume (see volumes.txt): fast, and separate from the
+# host's macOS build.
+ENV CARGO_TARGET_DIR=/home/dev/target
+
+USER dev

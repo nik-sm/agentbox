@@ -1,0 +1,9 @@
+# Podman options for every agentbox sandbox outside a project. Copied to
+# ~/.config/agentbox/podman-options.txt. A project's own podman-options.txt replaces it.
+#
+# Format: one option per line, written with "=", no quotes; `#` starts a comment.
+# Each option widens the sandbox (see CAUTION in the README). They apply when a sandbox
+# starts; for a running one, use `agentbox down` first.
+#
+# Hosts that enforce SELinux (Fedora, RHEL, AlmaLinux) need:
+# --security-opt=label=disable

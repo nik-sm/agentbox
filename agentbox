@@ -1,0 +1,871 @@
+#!/usr/bin/env bash
+# agentbox: run Claude Code and Codex in a podman sandbox of the current folder.
+#
+#   sandbox -- per-session internal network (no gateway, no DNS) -- squid -- internet
+#
+# The folder (or the project that contains it) is mounted under /workspaces, and squid allows
+# only what the allowlists name. Each folder has one sandbox that keeps running in the
+# background; `agentbox once` starts a single-use one. All settings live in ~/.config/agentbox/
+# by default. Linux (rootless podman) and macOS (podman machine).
+set -eo pipefail
+
+SELF_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd -P)"
+# AGENTBOX_CONFIG_DIR and AGENTBOX_STATE_DIR move agentbox's own folders only; the selftest uses
+# them, because podman reads its own settings (on macOS: the machine connection) from XDG_CONFIG_HOME.
+CONFIG_DIR="${AGENTBOX_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/agentbox}"
+STATE_DIR="${AGENTBOX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agentbox}"
+CLAUDE_DIR="$STATE_DIR/agents/claude"
+CODEX_DIR="$STATE_DIR/agents/codex"
+BASE_IMAGE=localhost/agentbox-base
+PROXY_IMAGE=localhost/agentbox-proxy
+PROTECT=".git/config .git/hooks .vscode .devcontainer"   # read-only: the host's git and editor act on these
+
+# `describe` and `ls` print to stdout; everything else prints to stderr. Color only on a
+# terminal; NO_COLOR turns it off (https://no-color.org).
+OUT=2; case "${1:-}" in describe|ls|uninstall) OUT=1 ;; esac
+if [ -t "$OUT" ] && [ -z "${NO_COLOR:-}" ]; then C_KEY=$'\033[36m' C_BOLD=$'\033[1m' C_OFF=$'\033[0m'
+else C_KEY="" C_BOLD="" C_OFF=""; fi
+if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then C_ERR=$'\033[31m' C_ERR_OFF=$'\033[0m'
+else C_ERR="" C_ERR_OFF=""; fi
+die() {  # MESSAGE [LINE...]: the message in red, then any further lines (hints) as they are
+  echo "${C_ERR}agentbox: $1${C_ERR_OFF}" >&2
+  shift
+  if [ $# != 0 ]; then printf '%s\n' "$@" >&2; fi
+  exit 1
+}
+say() { echo "${C_BOLD}agentbox:${C_OFF} $*" >&"$OUT"; }
+row() { printf '  %s[%-9s]%s %s\n' "$C_KEY" "$1" "$C_OFF" "$2" >&"$OUT"; }   # KEY TEXT: an indented line under a say
+
+usage() {
+  cat <<'USAGE'
+usage: agentbox [options] [-- CMD...]      open zsh (or run CMD) in this folder's sandbox; start it first if needed
+       agentbox once [options] [-- CMD...] start a single-use sandbox that ends with CMD (default: zsh)
+       agentbox restart-proxy [--allow D]  apply allowlist edits (and add hosts) to the running sandbox
+       agentbox down [NAME]                stop this folder's sandbox, or the one named NAME (see agentbox ls)
+       agentbox ls                         list the running sandboxes
+       agentbox init [NAME]                make this folder a project, with settings files to fill in
+       agentbox describe                   show the settings here, and what the proxy blocked
+       agentbox build                      rebuild the images, with the latest Claude Code and Codex
+       agentbox selftest [podman options]  check the sandbox's isolation
+       agentbox install                    link ~/.local/bin/agentbox to this checkout
+       agentbox uninstall                  list what agentbox left on this machine, with commands to remove it
+
+In a subfolder of a project, agentbox uses the project's sandbox.
+Settings and options apply when the sandbox starts. While it runs, `agentbox` only enters it:
+allowlist edits and more --allow hosts need `agentbox restart-proxy`, everything else `agentbox down`.
+Scripts use `agentbox once -- CMD`, which leaves nothing running.
+
+options (those with a value take it as `--name VALUE` or `--name=VALUE`; all can be repeated):
+  --allow DOMAIN         allow a domain (.example.com: with its subdomains) or host:port
+  -e VAR[=VALUE]         set a variable in the sandbox (without =VALUE: copy it from the host)
+  --offline              no network. With --allow: only those entries, and the saved allowlists are ignored
+
+podman options, passed to `podman run` unchanged; each one widens the sandbox (selftest takes them too):
+  --cap-add CAP          give the sandbox a capability, e.g. for podman inside it
+  --security-opt OPT     e.g. label=disable on a host that enforces SELinux
+  --volume SRC:DST[:ro]  mount another host folder
+
+settings: ~/.config/agentbox/ (allowlist.txt, env.txt, podman-options.txt, dotfiles/, projects/<name>/)
+USAGE
+}
+
+# ---------------------------------------------------------------- which settings apply
+
+slug() { echo "$1" | tr 'A-Z' 'a-z' | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g'; }
+
+setup_config() (  # first run: create the settings folder from the templates
+  umask 077
+  mkdir -p "$CONFIG_DIR"
+  chmod go-rwx "$CONFIG_DIR"  # also protect settings from earlier installations
+  mkdir -p "$CONFIG_DIR/projects" "$CONFIG_DIR/dotfiles"
+  mkdir -p "$CLAUDE_DIR" "$CODEX_DIR"
+  if [ ! -f "$CONFIG_DIR/allowlist.txt" ]; then cp "$SELF_DIR/allowlist.default" "$CONFIG_DIR/allowlist.txt"; fi
+  if [ ! -f "$CONFIG_DIR/env.txt" ]; then cp "$SELF_DIR/env.default" "$CONFIG_DIR/env.txt"; fi
+  if [ ! -f "$CONFIG_DIR/podman-options.txt" ]; then cp "$SELF_DIR/podman-options.default" "$CONFIG_DIR/podman-options.txt"; fi
+)
+
+# A folder without a project gets its name plus a short hash of its path, so two folders
+# with the same name (two "api" folders, say) get sandboxes of their own.
+folder_name() {  # PATH
+  local name
+  name="$(slug "$(basename "$1")")"
+  echo "${name:-folder}-$(printf '%s' "$1" | cksum | awk '{ printf "%06x", $1 % 16777216 }')"
+}
+
+# The folder's project, name, and paths in the sandbox; reads no settings file. The project is
+# the nearest folder, upwards, whose path a projects/*/workspace.txt file holds (written by
+# `agentbox init`); without one, the folder itself. SUB is the current folder's path inside it.
+locate() {
+  local f dir here path
+  here="$(pwd -P)"; dir="$here"
+  WS="$here"; SUB=""; PROJ_DIR=""
+  while [ -z "$PROJ_DIR" ]; do
+    for f in "$CONFIG_DIR"/projects/*/workspace.txt; do
+      if [ -f "$f" ] && read -r path <"$f" && [ "$path" = "$dir" ]; then
+        PROJ_DIR="$(dirname "$f")"; WS="$dir"; SUB="${here#"$dir"}"; SUB="${SUB#/}"
+      fi
+    done
+    [ "$dir" != / ] || break
+    dir="$(dirname "$dir")"
+  done
+  if [ -n "$PROJ_DIR" ]; then NAME="$(basename "$PROJ_DIR")"; CWS="/workspaces/$NAME"
+  else NAME="$(folder_name "$WS")"; CWS="/workspaces/by-path$WS"; fi
+  WORKDIR="$CWS${SUB:+/$SUB}"
+}
+
+resolve() {  # after locate: read the settings that apply
+  # A project's allowlist.txt, env.txt and podman-options.txt replace the global files of the
+  # same name; `agentbox init` starts them as copies of the global entries.
+  local optfile="$CONFIG_DIR/podman-options.txt"
+  IMAGE="$BASE_IMAGE"; ALLOWLISTS=("$CONFIG_DIR/allowlist.txt"); ENVFILES=("$CONFIG_DIR/env.txt")
+  VOLUMES=""; HISTORY=""
+  if [ -n "$PROJ_DIR" ]; then
+    if [ -f "$PROJ_DIR/Containerfile" ]; then IMAGE="localhost/agentbox-project-$NAME"; fi
+    if [ -f "$PROJ_DIR/allowlist.txt" ]; then ALLOWLISTS=("$PROJ_DIR/allowlist.txt"); fi
+    if [ -f "$PROJ_DIR/env.txt" ]; then ENVFILES=("$PROJ_DIR/env.txt"); fi
+    if [ -f "$PROJ_DIR/podman-options.txt" ]; then optfile="$PROJ_DIR/podman-options.txt"; fi
+    if [ -f "$PROJ_DIR/volumes.txt" ]; then VOLUMES="$PROJ_DIR/volumes.txt"; fi
+    HISTORY="$STATE_DIR/projects/$NAME/zsh_history"
+  fi
+  # OPTS: the saved podman options, then the command line's.
+  OPTS=()
+  if [ -f "$optfile" ]; then read_podman_options "$optfile"; fi
+  OPTS+=("${PODMAN_OPTS[@]}")
+  resolve_policy
+}
+
+read_podman_options() {  # FILE: append its lines (--cap-add=, --security-opt=, --volume=) to OPTS
+  local line
+  while read -r line; do
+    case "$line" in
+      --cap-add=?*|--security-opt=?*|--volume=?*) OPTS+=("$line") ;;
+      *) die "invalid line in $1: '$line' (write one --cap-add=, --security-opt= or --volume= option per line)" ;;
+    esac
+  done < <(sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//' "$1" | grep -v '^$')
+}
+
+# The folder's sandbox in the background has the folder's NAME as its ID; a single-use session's
+# ID is unique. `slug` never writes "_", so the suffixes cannot clash with another folder's names.
+session_names() {  # ID: the names of one session's containers, network, and settings folder
+  AGENT="agentbox-$1"; PROXY="agentbox-$1_proxy"; NET="agentbox-$1_net"
+  SESSION_DIR="$STATE_DIR/sessions/$1"
+}
+
+exists() {  # container|image NAME. A podman error stops agentbox, so it never reads as "missing".
+  local status=0
+  podman "$1" exists "$2" || status=$?
+  case "$status" in
+    0) return 0 ;;
+    1) return 1 ;;
+    *) die "could not check $1 $2 (podman exited $status)" ;;
+  esac
+}
+running() { exists container "$1" && [ "$(podman container inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }   # CONTAINER
+owner() { podman container inspect -f '{{index .Config.Labels "agentbox.workspace"}}' "$1" 2>/dev/null; }   # CONTAINER
+
+need_podman() {
+  command -v podman >/dev/null || die "podman not found (Ubuntu: apt install podman; Fedora: dnf install podman; macOS: brew install podman)"
+  podman version >/dev/null 2>&1 || die "podman does not answer (on macOS: podman machine start)"
+}
+
+refuse_home() {  # stop before mounting the home folder, or a folder that contains it
+  local home
+  home="$(cd ~ && pwd -P)"
+  case "$home/" in
+    "${WS%/}"/*) die "agentbox mounts the current folder, and $WS holds your home folder (keys, settings); cd into a project folder" ;;
+  esac
+}
+
+check_selinux() {  # stop before a build of several minutes that would end in a proxy that cannot start
+  if selinux_unhandled; then
+    die "SELinux is enforcing here and denies the sandbox its mounts; add this line to $CONFIG_DIR/podman-options.txt: --security-opt=label=disable"
+  fi
+}
+selinux_unhandled() { [ "$(getenforce 2>/dev/null)" = Enforcing ] && [[ " ${OPTS[*]} " != *" --security-opt=label="* ]]; }
+
+describe() {  # after locate: print the settings, and the state of the folder's sandbox
+  local AGENT PROXY NET SESSION_DIR blocked changed by="" up="" podman_ok=""
+  session_names "$NAME"
+  if podman version >/dev/null 2>&1; then podman_ok=1; fi
+  if [ -n "$podman_ok" ] && running "$AGENT"; then up=1; by="$(owner "$AGENT" || true)"; fi
+  if [ -n "$up" ] && [ "$by" = "$WS" ]; then read_saved_options; fi   # the settings it runs with
+  resolve
+  if [ -n "$PROJ_DIR" ]; then say "project $NAME${SUB:+ (from its subfolder $SUB)}"; else say "no project for this folder"; fi
+  row workspace "$WS -> $CWS"
+  row image "$IMAGE"
+  if ! uses_proxy; then row network "disabled"
+  else row network "proxy allows only: ${POLICY[*]:-(no entries)}"; fi
+  row agents "$STATE_DIR/agents (logins and transcripts, shared by all folders)"
+  row env "${ENVFILES[*]}"
+  row volumes "$(if [ -n "$VOLUMES" ]; then sed 's/#.*//; s/[[:space:]]//g' "$VOLUMES" | xargs; else echo none; fi)"
+  if [ "${#OPTS[@]}" != 0 ]; then row podman "${OPTS[*]}"; fi
+  if [ -z "$podman_ok" ]; then
+    row sandbox "unknown: podman does not answer (on macOS: podman machine start)"
+  elif [ -z "$up" ]; then
+    row sandbox "not running. launch with: 'agentbox'"
+  elif [ "$by" != "$WS" ]; then
+    row sandbox "the name $AGENT belongs to ${by:-another folder}; run 'agentbox init NAME' here to use another name"
+  else
+    row sandbox "running since $(podman container inspect -f '{{.State.StartedAt}}' "$AGENT" | sed -E 's/\.[0-9]+//')"
+    changed="$(changed_settings)"
+    if [ -n "$changed" ]; then row sandbox "changed since it started: $changed; to apply them: agentbox down, then agentbox"; fi
+    if uses_proxy && policy_pending; then row sandbox "allowlist changed; to apply it: agentbox restart-proxy"; fi
+    blocked="$(blocked_list 10)"
+    row blocked "${blocked:-nothing so far}"
+  fi
+  row history "${HISTORY:-not saved}"
+  local dotfiles; dotfiles="$(ls -A "$CONFIG_DIR/dotfiles" | xargs)"   # BSD xargs prints nothing for no input
+  row dotfiles "$CONFIG_DIR/dotfiles: ${dotfiles:-none}"
+  notes
+  if selinux_unhandled; then
+    row note "SELinux is enforcing here; add this line to $CONFIG_DIR/podman-options.txt: --security-opt=label=disable"
+  fi
+  row settings "edit these files on the host; an allowlist.txt applies at the next 'agentbox' here, the others when the sandbox starts"
+  row settings "  every folder:  $CONFIG_DIR/dotfiles/"
+  if [ -n "$PROJ_DIR" ]; then
+    row settings "  this project: $PROJ_DIR/{allowlist.txt,env.txt,podman-options.txt,volumes.txt,Containerfile}"
+    row settings "  after editing the Containerfile, run 'agentbox build' here"
+  else
+    row settings "  this folder:  $CONFIG_DIR/{allowlist.txt,env.txt,podman-options.txt} (for every folder without a project)"
+    row settings "  run 'agentbox init' here to give this folder settings of its own"
+  fi
+}
+
+notes() {  # [single-use]: warn about settings that surprise
+  if [ ! -e "$CONFIG_DIR/dotfiles/.gitconfig" ]; then
+    row note "no .gitconfig in dotfiles, so git in the sandbox has no name or email; to copy yours:"
+    row note "  git config -f $CONFIG_DIR/dotfiles/.gitconfig user.name \"\$(git config user.name)\""
+    row note "  git config -f $CONFIG_DIR/dotfiles/.gitconfig user.email \"\$(git config user.email)\""
+  fi
+  if [ -e "$WS/.env" ]; then row note ".env is in the workspace, so the agent can read it"; fi
+  git_note
+  if [ "${1:-}" != single-use ] && [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" = no ]; then
+    row note "linger is off, so the sandbox stops when you log out; to turn it on: loginctl enable-linger"
+  fi
+}
+
+git_note() {  # warn when git on the host would take config and hooks from outside the workspace's .git
+  if [ -d "$WS/.git" ] && [ -e "$WS/.git/commondir" ]; then
+    row note "$WS/.git/commondir exists: git on the host reads config and hooks from where it points; check it before running git on the host"
+  fi
+}
+
+init() {  # [NAME]: make the current folder a project, with commented settings files
+  local name dir here f entries by AGENT PROXY NET SESSION_DIR
+  setup_config; locate
+  here="$(pwd -P)"
+  if [ -n "$PROJ_DIR" ] && [ "$WS" = "$here" ]; then die "this folder is already project $NAME ($PROJ_DIR)"; fi
+  WS="$here"; refuse_home
+  name="$(slug "${1:-$(basename "$here")}")"
+  [ -n "$name" ] || die "give the project a name: agentbox init NAME"
+  dir="$CONFIG_DIR/projects/$name"
+  if [ -f "$dir/workspace.txt" ]; then
+    die "the name '$name' belongs to $(cat "$dir/workspace.txt"). If that project moved, edit $dir/workspace.txt; otherwise choose another name: agentbox init NAME"
+  fi
+  if podman version >/dev/null 2>&1; then
+    # Another folder's sandbox may run under this name; this folder's own, without the project's settings.
+    session_names "$name"
+    by="$(owner "$AGENT" || true)"
+    if [ -n "$by" ] && [ "$by" != "$here" ]; then die "a sandbox of $by runs under the name '$name'; choose another name: agentbox init NAME"; fi
+    session_names "$(folder_name "$here")"
+    if running "$AGENT" && [ "$(owner "$AGENT")" = "$here" ]; then
+      die "this folder's sandbox runs without the project's settings; stop it first: agentbox down"
+    fi
+  fi
+  mkdir -p "$dir"
+  echo "$here" >"$dir/workspace.txt"
+  for f in allowlist.txt env.txt podman-options.txt volumes.txt Containerfile.example; do
+    if [ ! -e "$dir/$f" ]; then
+      cp "$SELF_DIR/templates/$f" "$dir/$f"
+      # The project's file replaces the global one, so it starts with the global entries.
+      entries="$(grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$CONFIG_DIR/$f" 2>/dev/null || true)"
+      if [ -n "$entries" ]; then
+        printf '\n# Copied from %s by agentbox init:\n%s\n' "$CONFIG_DIR/$f" "$entries" >>"$dir/$f"
+      fi
+    fi
+  done
+  say "created project $name for $here"
+  row settings "$dir/: allowlist.txt env.txt podman-options.txt volumes.txt (each explains itself)"
+  row image "for a custom image, rename Containerfile.example there to Containerfile, then: agentbox build; more in $SELF_DIR/examples"
+  row next "agentbox"
+}
+
+# ---------------------------------------------------------------- building blocks
+
+bind() { ARGS+=(-v "$1:$2:$3"); }   # SRC DST ro|rw
+
+# Mount the workspace read-write, with the PROTECT paths read-only on top. Missing
+# folders are created first, and each path is a mount of its own, so the agent can neither
+# create, replace nor rename one. The same holds for .git itself, which stays writable.
+# VS Code runs tasks and settings from .vscode and dev container commands from .devcontainer on
+# the host, so an agent must not write them.
+mount_workspace() {
+  local rel
+  for rel in .git $PROTECT; do
+    if [ -L "$WS/$rel" ]; then
+      die "$WS/$rel is a symbolic link, which agentbox cannot protect; make it a real file or folder"
+    fi
+  done
+  for rel in .vscode .devcontainer; do   # remove_session removes them again
+    if [ ! -e "$WS/$rel" ]; then mkdir "$WS/$rel"; echo "$rel" >>"$SESSION_DIR/created"; fi
+  done
+  bind "$WS" "$CWS" rw
+  if [ -d "$WS/.git" ]; then
+    mkdir -p "$WS/.git/hooks"
+    bind "$WS/.git" "$CWS/.git" rw
+  elif [ -e "$WS/.git" ]; then   # a worktree's or submodule's .git file, which points at the real one
+    bind "$WS/.git" "$CWS/.git" ro
+  fi
+  for rel in $PROTECT; do
+    if [ -e "$WS/$rel" ]; then bind "$WS/$rel" "$CWS/$rel" ro; fi
+  done
+}
+
+add_volumes() {  # lines of "name:/path": persistent podman volumes, e.g. build caches
+  local name dst vol u
+  while IFS=: read -r name dst; do
+    vol="agentbox-$NAME-$name"; u=""
+    # a new volume is chowned to the dev user on first mount (:U), while it's still empty
+    podman volume exists "$vol" || { podman volume create "$vol" >/dev/null; u=":U"; }
+    ARGS+=(-v "$vol:$dst$u")
+  done < <(sed 's/#.*//; s/[[:space:]]//g' "$1" | grep -v '^$')
+}
+
+# ---------------------------------------------------------------- the proxy
+
+uses_proxy() { [ "$OFFLINE" != 1 ] || [ "${#ALLOW[@]}" != 0 ]; }
+
+resolve_policy() {
+  local entry port domain='^[A-Za-z0-9.-]+$' hostport='^[A-Za-z0-9.-]+:[0-9]+$'
+  POLICY=()
+  if [ "$OFFLINE" = 1 ]; then ALLOWLISTS=(); fi
+  while read -r entry; do
+    port="${entry##*:}"
+    if [[ "$entry" =~ $domain ]] || { [[ "$entry" =~ $hostport ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ]; }; then
+      POLICY+=("$entry")
+    else
+      die "invalid allowlist entry '$entry' (in an allowlist.txt or --allow): write a domain (.example.com with its subdomains) or host:port (port 1-65535), without scheme or path"
+    fi
+  # awk reads an empty list of files, and ends a last line that lacks a newline
+  done < <({ awk '{ print }' /dev/null "${ALLOWLISTS[@]}"; printf '%s\n' "${ALLOW[@]}"; } \
+             | sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//' | grep -v '^$' | sort -u)
+}
+
+allowlist_text() {  # the domains of POLICY, for squid's allowlist.txt
+  local entry
+  for entry in "${POLICY[@]}"; do
+    if [[ "$entry" != *:* ]]; then echo "$entry"; fi
+  done
+  echo ".invalid"   # so the file is never empty
+}
+
+hostports_text() {  # the host:port entries of POLICY, as squid rules for hostports.conf
+  local entry n=0
+  for entry in "${POLICY[@]}"; do
+    if [[ "$entry" == *:* ]]; then
+      n=$((n + 1))
+      printf 'acl hp%d dstdomain -n %s\nacl hp%d_port port %s\nhttp_access allow hp%d_port hp%d\n' \
+        "$n" "${entry%:*}" "$n" "${entry#*:}" "$n" "$n"
+    fi
+  done
+}
+
+policy_pending() {  # true when POLICY differs from what the running proxy has
+  ! { allowlist_text | cmp -s - "$SESSION_DIR/squid/allowlist.txt" \
+      && hostports_text | cmp -s - "$SESSION_DIR/squid/hostports.conf"; }
+}
+
+write_policy() {  # the proxy's settings files, read when it starts
+  allowlist_text >"$SESSION_DIR/squid/allowlist.txt"
+  hostports_text >"$SESSION_DIR/squid/hostports.conf"
+}
+
+wait_proxy() {  # wait until the new proxy accepts connections
+  local i logs
+  for i in $(seq 50); do
+    logs="$(podman logs "$PROXY" 2>&1 || true)"
+    if [[ "$logs" == *"Accepting HTTP"* ]]; then return; fi
+    if [ "$i" = 50 ] || ! running "$PROXY"; then
+      echo "$logs" >&2; die "the proxy did not start (squid output above)"
+    fi
+    sleep 0.2
+  done
+}
+
+start_proxy() {  # [IP]: start the proxy on the session's network, at IP when given; sets PROXY_IP
+  # The proxy reads its settings from host files too, so it takes the session's
+  # --security-opt options (SELinux). No --rm: after a failed start, its output is still there.
+  # Its log holds one line per request, so it is capped for a sandbox that runs for weeks.
+  local opt security=() net="$NET"
+  for opt in "${OPTS[@]}"; do
+    if [[ "$opt" == --security-opt=* ]]; then security+=("$opt"); fi
+  done
+  if [ -n "${1:-}" ]; then net="$NET:ip=$1"; fi
+  # uid 13 is Debian's "proxy" user; keep-id maps it to the host user so it can read the session files
+  podman run --pull=never -d --name "$PROXY" --label "agentbox.workspace=$WS" \
+    --log-driver k8s-file --log-opt max-size=10mb \
+    --network podman --network "$net" \
+    --userns keep-id:uid=13,gid=13 --user 13:13 --cap-drop all --security-opt no-new-privileges \
+    "${security[@]}" \
+    -v "$SELF_DIR/squid.conf:/etc/squid/squid.conf:ro" -v "$SESSION_DIR/squid:/etc/squid/session:ro" \
+    "$PROXY_IMAGE" >/dev/null
+  wait_proxy
+  PROXY_IP="$(podman inspect -f "{{(index .NetworkSettings.Networks \"$NET\").IPAddress}}" "$PROXY")"
+}
+
+blocked_hosts() {  # "COUNT HOST" lines, most blocked first. In squid's log, field 4 is the result, 7 the URL.
+  # The agent chooses these names, so only printable characters reach the host's terminal.
+  { podman logs "$PROXY" 2>/dev/null || true; } | awk '$4 ~ /DENIED/ {print $7}' \
+    | sed -E 's#^[a-z]+://##; s#[:/].*##' | LC_ALL=C tr -cd '[:print:]\n' | sort | uniq -c | sort -rn
+}
+
+blocked_list() {  # MAX: "host (count), ..." for the most blocked hosts, and how many more there are
+  blocked_hosts | awk -v max="$1" '
+    NR <= max { printf "%s%s (%s)", (NR > 1 ? ", " : ""), $2, $1 }
+    END { if (NR > max) printf ", and %d more", NR - max }'
+}
+
+show_blocked() {
+  local list
+  list="$(blocked_list 20)"
+  if [ -n "$list" ]; then say "blocked while it ran: $list. To allow a host: --allow HOST, or add it to an allowlist.txt"; fi
+}
+
+# ---------------------------------------------------------------- sessions
+
+remove_session() {  # remove the containers, the network, and the settings folder of the session
+  local others rel
+  if [ -n "$AGENT" ]; then podman rm -f -t 5 "$AGENT" >/dev/null 2>&1 || true; fi
+  if [ -n "$PROXY" ]; then podman rm -f -t 2 "$PROXY" >/dev/null 2>&1 || true; fi
+  if [ -n "$NET" ]; then podman network rm -f "$NET" >/dev/null 2>&1 || true; fi
+  if [ -n "$SESSION_DIR" ] && [ -n "$WS" ] && [ -f "$SESSION_DIR/created" ]; then
+    # The empty folders this session created go, but only while no other container of the folder
+    # exists: removing a folder that another sandbox mounts would take its protection away.
+    others="$(podman ps -aq --filter "label=agentbox.workspace=$WS" 2>/dev/null)" || others=unknown
+    if [ -z "$others" ]; then
+      while read -r rel; do rmdir "$WS/$rel" 2>/dev/null || true; done <"$SESSION_DIR/created"
+    fi
+  fi
+  if [ -n "$SESSION_DIR" ]; then rm -rf "$SESSION_DIR"; fi
+}
+
+# One launcher at a time starts, stops, or restarts the proxy of a folder's sandbox. mkdir is atomic, also on macOS.
+lock() {
+  LOCK="$STATE_DIR/sessions/$NAME.lock"
+  mkdir -p "$STATE_DIR/sessions"
+  mkdir "$LOCK" 2>/dev/null || { LOCK=""; die "another agentbox is starting or stopping $AGENT; if none is, remove $STATE_DIR/sessions/$NAME.lock"; }
+}
+unlock() { if [ -n "$LOCK" ]; then rmdir "$LOCK" 2>/dev/null || true; LOCK=""; fi; }
+
+finish() {  # on exit: remove a session that did not start, and release the lock
+  set +e
+  if [ -n "$CLEANUP" ]; then
+    if uses_proxy; then show_blocked; fi
+    remove_session
+  fi
+  unlock
+}
+
+# ---------------------------------------------------------------- images
+
+build_project() {  # NAME: build the image for projects/NAME/Containerfile on top of the base image
+  podman build --build-arg "BASE=$BASE_IMAGE" -t "localhost/agentbox-project-$1" \
+    -f "$CONFIG_DIR/projects/$1/Containerfile" "$CONFIG_DIR/projects/$1"
+}
+
+build_proxy() {
+  podman build "$@" -t "$PROXY_IMAGE" -f "$SELF_DIR/Containerfile.proxy" "$SELF_DIR"
+}
+
+build_base() {
+  podman build "$@" -t "$BASE_IMAGE" -f "$SELF_DIR/Containerfile" "$SELF_DIR"
+}
+
+build_images() {
+  need_podman
+  locate
+  build_proxy --pull=newer
+  build_base --pull=newer --build-arg "AGENTS_BUST=$(date +%s)"
+  if [ -n "$PROJ_DIR" ] && [ -f "$PROJ_DIR/Containerfile" ]; then build_project "$NAME"; fi
+  say "built the images; a running sandbox moves to them after 'agentbox down'"
+}
+
+prepare_images() {  # build the images this session needs and lacks
+  local image="" proxy=""
+  if ! exists image "$IMAGE"; then image=1; fi
+  if uses_proxy && ! exists image "$PROXY_IMAGE"; then proxy=1; fi
+  if [ -n "$image" ] || [ -n "$proxy" ]; then say "building the images (the first time takes a few minutes)"; fi
+  if [ -n "$image" ] && ! exists image "$BASE_IMAGE"; then build_base; fi
+  if [ -n "$image" ] && [ "$IMAGE" != "$BASE_IMAGE" ]; then build_project "$NAME"; fi
+  if [ -n "$proxy" ]; then build_proxy; fi
+}
+
+# ---------------------------------------------------------------- start a session
+
+start_session() {  # ID KIND: start the proxy and fill ARGS with the agent's `podman run` options
+  local f p u
+  session_names "$1"
+  mkdir -p "$SESSION_DIR/squid"
+  # A copy of the dotfiles with links followed, so entries can point at the host's own files.
+  cp -RL "$CONFIG_DIR/dotfiles" "$SESSION_DIR/dotfiles" \
+    || say "some files in $CONFIG_DIR/dotfiles could not be copied (a broken symlink?); see above"
+  mkdir -p "$SESSION_DIR/dotfiles"
+
+  ARGS=(run --pull=never --rm --init --name "$AGENT" --hostname "$NAME"
+    --label "agentbox.workspace=$WS" --label "agentbox.kind=$2"
+    --userns keep-id:uid=1000,gid=1000 --user 1000:1000   # the host user = "dev" inside
+    --cap-drop all --security-opt no-new-privileges
+    -w "$WORKDIR" -e TERM -e COLORTERM
+    -e AGENTBOX=1)   # lets a .zshrc shared with the host tell it is in the sandbox
+
+  bind "$CLAUDE_DIR" /home/dev/.claude rw
+  bind "$CODEX_DIR" /home/dev/.codex rw
+  bind "$SESSION_DIR/dotfiles" /home/dev/.dotfiles ro
+  if [ -n "$HISTORY" ]; then   # a project's shell history, kept on the host
+    mkdir -p "$(dirname "$HISTORY")"
+    bind "$(dirname "$HISTORY")" /home/dev/.local/state/agentbox rw
+    ARGS+=(-e HISTFILE=/home/dev/.local/state/agentbox/zsh_history)
+  fi
+  mount_workspace
+  if [ -n "$VOLUMES" ]; then add_volumes "$VOLUMES"; fi
+  ARGS+=("${OPTS[@]}")
+  for f in "${ENVFILES[@]}"; do ARGS+=(--env-file "$f"); done
+  for p in "${ENVS[@]}"; do ARGS+=(-e "$p"); done
+
+  if ! uses_proxy; then
+    NET=""; ARGS+=(--network none)   # no proxy either: nothing is reachable
+  else
+    write_policy
+    podman network create --internal --disable-dns "$NET" >/dev/null
+    start_proxy
+    echo "$PROXY_IP" >"$SESSION_DIR/proxy-ip"   # the sandbox reaches the proxy at this address only
+    u="http://$PROXY_IP:3128"
+    ARGS+=(--network "$NET" --dns none -e "HTTP_PROXY=$u" -e "HTTPS_PROXY=$u" -e "http_proxy=$u"
+      -e "https_proxy=$u" -e NO_PROXY=localhost,127.0.0.1 -e no_proxy=localhost,127.0.0.1)
+  fi
+}
+
+once() {  # [CMD...] (default: the image's zsh): a single-use session that ends with CMD
+  local rc=0
+  setup_config; locate; resolve; refuse_home; need_podman; check_selinux
+  if [ -n "$SUB" ]; then say "using project $NAME at $WS"; fi
+  notes single-use
+  prepare_images
+  CLEANUP=1
+  start_session "$NAME-$(date +%s)-$$" single-use
+  allow_note "for this single-use sandbox"
+  if [ -t 0 ] && [ -t 1 ]; then ARGS+=(-t); fi   # see attach
+  podman "${ARGS[@]}" -i "$IMAGE" "$@" || rc=$?
+  exit "$rc"
+}
+
+# ---------------------------------------------------------------- the folder's sandbox in the background
+
+check_owner() {  # stop if the names of this folder's sandbox belong to another folder
+  local c by
+  for c in "$AGENT" "$PROXY"; do
+    by="$(owner "$c")" || continue
+    if [ "$by" != "$WS" ]; then
+      die "$c belongs to ${by:-another folder} (stop it there: cd ${by:-FOLDER} && agentbox down); or run 'agentbox init NAME' here to use another name"
+    fi
+  done
+}
+
+cli_options() {  # the options in effect, one per line, as the sandbox's options file keeps them
+  local x
+  for x in "${ALLOW[@]}"; do echo "--allow=$x"; done | sort -u
+  for x in "${ENVS[@]}"; do echo "-e=$x"; done
+  if [ "$OFFLINE" = 1 ]; then echo --offline; fi
+  for x in "${PODMAN_OPTS[@]}"; do echo "$x"; done
+}
+
+read_saved_options() {  # add the options the running sandbox keeps to ALLOW, ENVS, PODMAN_OPTS and OFFLINE
+  local line
+  while read -r line; do
+    case "$line" in
+      --allow=*) ALLOW+=("${line#--allow=}") ;;
+      -e=*) ENVS+=("${line#-e=}") ;;
+      --offline) OFFLINE=1 ;;
+      ?*) PODMAN_OPTS+=("$line") ;;
+    esac
+  done <"$SESSION_DIR/options"
+}
+
+settings_summary() {  # "KIND CHECKSUM" lines: what a container keeps from its start until it restarts
+  # Sorted and without comments, so neither the order of options nor a comment counts as a change.
+  echo "options $( { printf '%s\n' "${OPTS[@]}" "${ENVS[@]}"; echo "offline=$OFFLINE"; } | LC_ALL=C sort | cksum)"
+  echo "env $(cat "${ENVFILES[@]}" 2>/dev/null | grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' | cksum)"
+  echo "volumes $(cat /dev/null ${VOLUMES:+"$VOLUMES"} | sed 's/#.*//; s/[[:space:]]//g' | grep -v '^$' | cksum)"
+  echo "dotfiles $( (cd "$CONFIG_DIR/dotfiles" 2>/dev/null && find -L . -type f -exec cksum {} + 2>/dev/null | LC_ALL=C sort) | cksum)"
+  echo "image $(podman image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null)"
+}
+
+changed_settings() {  # the kinds of settings that differ from the sandbox's start, comma-separated
+  { settings_summary | diff "$SESSION_DIR/settings" - || true; } \
+    | awk '/^>/ { printf "%s%s", sep, $2; sep = ", " }'
+}
+
+allowlist_file() {  # the allowlist.txt that keeps hosts for this folder: the project's, or the global one
+  if [ -n "$PROJ_DIR" ]; then echo "$PROJ_DIR/allowlist.txt"; else echo "$CONFIG_DIR/allowlist.txt"; fi
+}
+
+allow_note() {  # LIFETIME: say how long this command's --allow entries last, and how to keep them
+  local x
+  for x in "${CLI_ALLOW[@]}"; do say "$x allowed $1; add it to '$(allowlist_file)' to allow it permanently"; done
+}
+
+sandbox() {  # [CMD...]: run CMD (default: zsh) in the folder's sandbox; start it first if needed
+  local changed
+  setup_config; locate; refuse_home; need_podman
+  session_names "$NAME"
+  check_owner
+  lock
+  if [ -n "$SUB" ]; then say "using project $NAME at $WS"; fi
+  if running "$AGENT"; then   # enter it as it is; restart-proxy and down change it
+    if [ "${#ALLOW[@]}" != 0 ]; then
+      die "$AGENT is currently running." "" \
+        "HINT: To add a host temporarily (until agentbox down):" $'\t'"agentbox restart-proxy --allow HOST" "" \
+        "HINT: To add a host permanently, edit this file, then run \`agentbox restart-proxy\`:" $'\t'"$(allowlist_file)"
+    fi
+    if [ "${#ENVS[@]}" != 0 ] || [ "${#PODMAN_OPTS[@]}" != 0 ] || [ "$OFFLINE" = 1 ]; then
+      die "$AGENT is currently running; use 'agentbox down' first to start it with these options"
+    fi
+    read_saved_options
+    resolve
+    changed="$(changed_settings)"
+    if [ -n "$changed" ]; then say "changed since $AGENT started: $changed; to apply them: agentbox down, then agentbox"; fi
+    if uses_proxy && ! running "$PROXY"; then
+      say "the proxy of $AGENT is not running, so the sandbox has no network; to start it again: agentbox restart-proxy"
+    elif uses_proxy && policy_pending; then
+      say "allowlist changed; to apply it: agentbox restart-proxy"
+    fi
+  else
+    resolve
+    start
+    allow_note "until 'agentbox down'"
+  fi
+  attach "$@"
+}
+
+restart_proxy() {  # replace the running sandbox's proxy with one that has the current allowlists
+  setup_config; locate; need_podman
+  session_names "$NAME"
+  check_owner
+  running "$AGENT" || die "no sandbox is running for this folder; 'agentbox' starts one"
+  [ -f "$SESSION_DIR/proxy-ip" ] || die "$AGENT was started without network; use 'agentbox down' first"
+  lock
+  read_saved_options
+  resolve
+  show_blocked
+  podman rm -f -t 2 "$PROXY" >/dev/null
+  write_policy
+  start_proxy "$(cat "$SESSION_DIR/proxy-ip")"
+  cli_options >"$SESSION_DIR/options"
+  say "restarted the proxy of $AGENT"
+  row allows "${POLICY[*]}"
+  allow_note "until 'agentbox down'"
+}
+
+start() {  # start the folder's sandbox in the background
+  local i
+  check_selinux
+  say "starting $AGENT in the background"
+  notes
+  remove_session   # the leftovers of a sandbox that stopped
+  prepare_images
+  CLEANUP=1   # until it runs, an exit removes what has started
+  start_session "$NAME" sandbox
+  cli_options >"$SESSION_DIR/options"
+  settings_summary >"$SESSION_DIR/settings"
+  podman "${ARGS[@]}" -d "$IMAGE" sleep infinity >/dev/null
+  for i in $(seq 50); do   # the entrypoint copies the dotfiles first
+    if podman exec "$AGENT" test -e /tmp/agentbox-ready 2>/dev/null; then break; fi
+    running "$AGENT" || die "the sandbox stopped right after it started; 'agentbox once' starts the same setup in the foreground"
+    sleep 0.1
+  done
+  CLEANUP=""
+}
+
+attach() {  # [CMD...]: run CMD (default: zsh) in the running sandbox, in the current folder
+  local term="${TERM:-xterm-256color}" tty=-i
+  if [ $# = 0 ]; then set -- zsh; fi
+  # A terminal only when both ends are one: with output into a pipe, podman would switch the
+  # terminal to raw mode and, killed by the closing pipe, leave it so.
+  if [ -t 0 ] && [ -t 1 ]; then tty=-it; fi
+  # zsh and tmux need a terminfo entry for the terminal type; the image lacks some, such as Ghostty's.
+  if ! podman exec "$AGENT" infocmp "$term" >/dev/null 2>&1; then term=xterm-256color; fi
+  unlock
+  exec podman exec "$tty" -w "$WORKDIR" -e "TERM=$term" -e COLORTERM "$AGENT" "$@"
+}
+
+down() {  # [NAME]: stop this folder's sandbox, or the one named NAME, as `agentbox ls` shows it
+  local windows answer
+  setup_config; need_podman
+  if [ -n "${1:-}" ]; then   # from any folder, also one that no longer exists
+    NAME="${1#agentbox-}"
+    session_names "$NAME"
+    if ! exists container "$AGENT" && ! exists container "$PROXY" && [ ! -d "$SESSION_DIR" ]; then
+      die "no sandbox named $AGENT; 'agentbox ls' lists the running ones"
+    fi
+    WS="$(owner "$AGENT" || owner "$PROXY" || true)"
+  else
+    locate
+    session_names "$NAME"
+    check_owner
+    if [ -n "$SUB" ]; then say "using project $NAME at $WS"; fi
+    if ! exists container "$AGENT" && ! exists container "$PROXY" && [ ! -d "$SESSION_DIR" ]; then
+      say "no sandbox is running for this folder"
+      return
+    fi
+  fi
+  if [ -t 0 ]; then   # ask before ending tmux windows; scripts stop without asking
+    windows="$({ podman exec "$AGENT" tmux list-windows -a 2>/dev/null || true; } | wc -l | tr -d ' ')"
+    if [ "$windows" != 0 ]; then
+      read -r -p "agentbox: stop $AGENT? It ends everything that runs in it (tmux windows: $windows) [y/N] " answer
+      if [[ "$answer" != [yY]* ]]; then say "kept $AGENT running"; return; fi
+    fi
+  fi
+  lock
+  show_blocked
+  remove_session
+  say "stopped $AGENT"
+  git_note
+}
+
+sandbox_names() { podman ps --filter label=agentbox.kind --format '{{.Names}}'; }   # the running agent containers
+
+list() {  # the running sandboxes of every folder
+  local names rows tab
+  tab="$(printf '\t')"
+  need_podman
+  names="$(sandbox_names)"
+  if [ -z "$names" ]; then say "no sandbox is running"; return; fi
+  # `podman ps` templates cannot look up one label in every podman version; `inspect` can.
+  rows="$(podman container inspect \
+    --format "{{index .Config.Labels \"agentbox.kind\"}}$tab{{.Name}}$tab{{.State.StartedAt}}$tab{{index .Config.Labels \"agentbox.workspace\"}}" \
+    $names | sed -E 's/\.[0-9]+ / /')"
+  rows="$(printf 'KIND%sNAME%sSTARTED%sFOLDER\n%s\n' "$tab" "$tab" "$tab" "$rows")"
+  if command -v column >/dev/null; then echo "$rows" | column -t -s "$tab"; else echo "$rows"; fi
+  echo
+  say "To stop a sandbox: agentbox down NAME. A single-use sandbox stops by itself when its shell or command exits."
+}
+
+# ---------------------------------------------------------------- install
+
+install() {  # link ~/.local/bin/agentbox to this checkout and create the settings folder; edits no shell rc file
+  local bin="$HOME/.local/bin" link="$HOME/.local/bin/agentbox"
+  setup_config
+  mkdir -p "$bin"
+  if [ -L "$link" ] && [ "$(readlink "$link")" = "$SELF_DIR/agentbox" ]; then
+    say "already installed: $link -> $SELF_DIR/agentbox"
+  elif [ -e "$link" ] || [ -L "$link" ]; then
+    die "$link exists and is not a link to this checkout; remove it, then run: $SELF_DIR/agentbox install"
+  else
+    ln -s "$SELF_DIR/agentbox" "$link"
+    say "installed: $link -> $SELF_DIR/agentbox"
+  fi
+  case ":$PATH:" in
+    *":$bin:"*) ;;
+    *) say "$bin is not on your PATH; add this line to your shell's rc file (~/.zshrc or ~/.bashrc):"
+       echo "  export PATH=\"\$HOME/.local/bin:\$PATH\"" >&2 ;;
+  esac
+  say "settings: $CONFIG_DIR"
+  say "next: cd into a project folder, then: agentbox init NAME"
+}
+
+step() { printf '\n%s[%s]%s\n%s\n' "$C_KEY" "$1" "$C_OFF" "$2" >&"$OUT"; }   # LABEL COMMANDS: one step of uninstall
+
+uninstall() {  # list what agentbox left on this machine; removes nothing. Each listing is best effort.
+  local rows
+  say "To remove what agentbox left on this machine, run the commands you need (it removes nothing itself):"
+  if podman version >/dev/null 2>&1; then
+    rows="$(sandbox_names 2>/dev/null || true)"
+    if [ -n "$rows" ]; then
+      rows="$(echo "$rows" | sed 's/^/agentbox down /')"
+      step "stop the running sandboxes" "$rows"
+    fi
+    rows="$(podman images --format '{{.Repository}}' 2>/dev/null | grep '^localhost/agentbox-' | sort -u | xargs || true)"
+    if [ -n "$rows" ]; then step "cleanup images" "podman rmi $rows"; fi
+    rows="$(podman volume ls --format '{{.Name}}' 2>/dev/null | grep '^agentbox-' | xargs || true)"
+    if [ -n "$rows" ]; then step "cleanup volumes" "podman volume rm $rows"; fi
+  else
+    step "podman does not answer" "# so running sandboxes, images and volumes are not listed (on macOS: podman machine start)"
+  fi
+  if [ -L "$HOME/.local/bin/agentbox" ]; then step "cleanup launcher" "rm $HOME/.local/bin/agentbox"; fi
+  step "cleanup settings: allowlists, env, podman options, dotfiles, projects" "rm -r $CONFIG_DIR"
+  step "cleanup logins and transcripts of Claude Code and Codex, shell history" "rm -r $STATE_DIR"
+  step "cleanup this checkout" "rm -rf $SELF_DIR"
+}
+
+# ---------------------------------------------------------------- main
+
+ALLOW=(); ENVS=(); PODMAN_OPTS=(); OFFLINE=0; MODE=sandbox
+AGENT=""; PROXY=""; NET=""; SESSION_DIR=""; WS=""; LOCK=""; CLEANUP=""
+trap finish EXIT
+trap 'exit 130' INT TERM HUP
+
+# After --, all arguments (including --help) belong to the sandbox command.
+for arg in "$@"; do
+  case "$arg" in
+    --) break ;;
+    -h|--help) usage; exit 0 ;;
+  esac
+done
+
+need() { if [[ -z "${2:-}" || "$2" == -* ]]; then die "$1 needs a value (see agentbox --help)"; fi; }
+
+case "${1:-}" in
+  help) usage; exit ;;
+  init)
+    [ "$#" -le 2 ] && [[ "${2:-}" != -* ]] || die "usage: agentbox init [NAME]"
+    init "${2:-}"; exit ;;
+  down)
+    [ "$#" -le 2 ] && [[ "${2:-}" != -* ]] || die "usage: agentbox down [NAME]"
+    down "${2:-}"; exit ;;
+  describe|build|ls|install|uninstall)
+    [ "$#" -eq 1 ] || die "unexpected argument to $1: $2 (see agentbox --help)"
+    case "$1" in
+      describe) setup_config; locate; describe ;;
+      build) build_images ;;
+      ls) list ;;
+      install) install ;;
+      uninstall) uninstall ;;
+    esac
+    exit ;;
+  once|restart-proxy) MODE="$1"; shift ;;
+  selftest)
+    shift
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --cap-add|--security-opt|--volume) need "$@"; PODMAN_OPTS+=("$1=$2"); shift 2 ;;
+        --cap-add=?*|--security-opt=?*|--volume=?*) PODMAN_OPTS+=("$1"); shift ;;
+        *) die "unexpected argument to selftest: $1 (see agentbox --help)" ;;
+      esac
+    done
+    exec "$SELF_DIR/selftest.sh" "${PODMAN_OPTS[@]}" ;;
+esac
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --allow)    need "$@"; ALLOW+=("$2"); shift 2 ;;
+    --allow=?*) ALLOW+=("${1#--allow=}"); shift ;;
+    -e)         need "$@"; ENVS+=("$2"); shift 2 ;;
+    -e=?*)      ENVS+=("${1#-e=}"); shift ;;
+    --offline)  OFFLINE=1; shift ;;
+    --cap-add|--security-opt|--volume) need "$@"; PODMAN_OPTS+=("$1=$2"); shift 2 ;;
+    --cap-add=?*|--security-opt=?*|--volume=?*) PODMAN_OPTS+=("$1"); shift ;;
+    --)         shift; break ;;
+    -*) die "unknown option: $1 (see agentbox --help)" ;;
+    *)  die "unknown command '$1' (commands: once, restart-proxy, down, ls, init, describe, build, selftest, install, uninstall); to run it in the sandbox: agentbox -- $1" ;;
+  esac
+done
+CLI_ALLOW=("${ALLOW[@]}")
+case "$MODE" in
+  once) once "$@" ;;
+  sandbox) sandbox "$@" ;;
+  restart-proxy)
+    if [ "$#" != 0 ] || [ "${#ENVS[@]}" != 0 ] || [ "${#PODMAN_OPTS[@]}" != 0 ] || [ "$OFFLINE" = 1 ]; then
+      die "restart-proxy takes only --allow HOST"
+    fi
+    restart_proxy ;;
+esac

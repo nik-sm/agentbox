@@ -1,0 +1,5 @@
+# Podman inside the sandbox writes the id maps of its containers (SETUID, SETGID) and
+# unpacks image layers with chroot (SYS_CHROOT). Each capability widens the sandbox.
+--cap-add=SETUID
+--cap-add=SETGID
+--cap-add=SYS_CHROOT

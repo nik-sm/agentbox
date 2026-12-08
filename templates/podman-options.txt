@@ -1,0 +1,14 @@
+# Podman options for this project's sandbox. This file replaces ~/.config/agentbox/podman-options.txt
+# for this project, so `agentbox init` copied that file's entries (if any) to the end of this one.
+# They apply when the sandbox starts; for a running one, use `agentbox down` first.
+#
+# Format: one option per line, written with "=", no quotes; `#` starts a comment.
+# Each option widens the sandbox (see CAUTION in the README).
+#
+# Mount a host folder read-only:
+# --volume=/srv/datasets:/data:ro
+#
+# Let podman inside the sandbox build images (see examples/nested-build-multi-user):
+# --cap-add=SETUID
+# --cap-add=SETGID
+# --cap-add=SYS_CHROOT

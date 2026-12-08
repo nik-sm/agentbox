@@ -1,0 +1,91 @@
+# rust-game-dev: domains on top of the global allowlist (which covers Claude Code and Codex).
+
+# Rust
+.crates.io                 # crates (index, downloads)
+.rustup.rs                 # rustup
+.rust-lang.org             # toolchains, docs
+.github.com                # git dependencies
+.githubusercontent.com     # git dependencies
+
+# Docs for building (optional, but useful to the agents)
+docs.rs                    # crate API docs (Bevy, lightyear, ...)
+bevy.org                   # Bevy's site, examples, migration guides
+bevyengine.org             # Bevy's old domain (redirects)
+.github.io                 # Bevy cheatbook, lightyear book, dev blogs (.github.com doesn't cover this)
+thisweekinbevy.com         # community showcases and techniques
+
+# Game wikis and guides
+.wikipedia.org             # general reference
+.wiki.gg                   # wikis that left Fandom (Terraria, Warcraft, Risk of Rain, ...)
+gamerant.com               # game guides
+www.thegamer.com           # game guides, design pieces
+wiki.leagueoflegends.com   # LoL wiki: Swarm mode tables
+.thebackdash.com           # Swarm enemy types, missions
+vampire.survivors.wiki     # the bullet heaven reference game
+azeroth-survivors.org      # Azeroth Survivors guides
+hadesguides.com            # Hades boons, aspects, rooms (roguelites)
+worms2d.info               # Worms Knowledge Base: exact weapon physics
+
+# Design and level design (any genre)
+www.gamedeveloper.com      # postmortems, design articles
+www.gamasutra.com          # old links to Game Developer (redirects)
+gdcvault.com               # GDC talk pages and free slides
+www.redblobgames.com       # hex grids, pathfinding, map generation, tower defense flow fields
+book.leveldesignbook.com   # The Level Design Book: layout, flow, FPS and open world
+gameprogrammingpatterns.com  # game loop, state, components
+lostgarden.com             # Daniel Cook's design essays (loops, skill atoms)
+www.designer-notes.com     # Soren Johnson's design essays
+www.boristhebrave.com      # wave function collapse, dungeon and level generation
+.substack.com              # design essays (e.g. Hades boons)
+.itch.io                   # devlogs, jam games, GMTK's Platformer Toolkit
+gamedev.stackexchange.com  # specific how-tos
+# web.archive.org          # dead blog posts. Off by default: /save/<url> makes the
+                           # archive fetch any URL, i.e. an open egress relay.
+
+# Graphics and look
+80.lv                      # art and shader breakdowns, stylized environments
+iquilezles.org             # noise, SDFs, procedural terrain and color
+catlikecoding.com          # procedural meshes, hex map series, rendering
+simonschreibt.de           # "Game Art Tricks": how effects are faked
+www.adriancourreges.com    # frame-by-frame rendering studies of real games
+thebookofshaders.com       # shader basics, patterns, noise
+lospec.com                 # color palettes
+kenney.nl                  # low-poly reference for style and proportions (CC0)
+
+# Platformers (2D and 3D)
+maddymakesgames.com        # Celeste/TowerFall movement and physics notes
+www.mariowiki.com          # power-ups, enemy and level-element catalogues
+
+# Open world and RPG (Zelda, WoW, Diablo, Minecraft)
+zeldawiki.wiki             # Zelda Wiki (left Fandom): items, dungeons, puzzles
+minecraft.wiki             # blocks, crafting, world generation (block-world idea)
+www.wowhead.com            # WoW spells, talents, dungeon mechanics
+maxroll.gg                 # Diablo 4 skill trees, systems, builds
+thealexandrian.net         # dungeon and quest design ("Jaquaying the dungeon")
+
+# Shooters and netcode (Halo, Unreal Tournament, Left 4 Dead, Counter-Strike)
+www.halopedia.org          # Halo wiki (not Fandom): weapons, shields, sandbox design
+liquipedia.net             # Counter-Strike maps, weapons, economy (curl only)
+www.valvesoftware.com      # Valve's publications: the Left 4 Dead AI Director papers
+developer.valvesoftware.com  # Source networking, lag compensation, map design
+gafferongames.com          # networked physics, snapshots, reliability
+www.gabrielgambetta.com    # client-side prediction, entity interpolation
+fabiensanglard.net         # Doom/Quake engine reviews
+
+# Board and strategy games (Catan, Civilization, Risk, Age of Empires, abstract games)
+ludii.games                # rules and history of 1000+ board games
+www.boardspace.net         # rules of abstract games (Hive, hex games, ...)
+.chessprogramming.org      # board-game AI: search, evaluation
+www.catan.com              # official rules
+.civfanatics.com           # Civilization mechanics, design discussion
+www.ageofempires.com       # official AoE site: civilizations, units, economy
+
+# Open-licensed 3D models and materials (CC0 / public domain / CC-BY; check each license)
+.polyhaven.com             # CC0 photoreal props, PBR materials, HDRIs (site, cdn, api)
+.polyhaven.org             # Poly Haven's download host (dl.polyhaven.org)
+.ambientcg.com             # CC0 PBR materials: brick, wood, stone, roofing
+.si.edu                    # Smithsonian Open Access 3D scans (3d.si.edu, edan.si.edu), CC0
+.nasa.gov                  # NASA 3D resources (nasa3d.arc, science.nasa.gov), public domain
+.sketchfab.com             # CC0/CC-BY models by licence filter (site, media cdn); downloads need the user's login
+.poly.pizza                # ex-Google Poly archive (static.poly.pizza), CC0/CC-BY
+.opengameart.org           # per-asset licences; useful for sounds and textures too

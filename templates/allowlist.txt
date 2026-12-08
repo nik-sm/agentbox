@@ -1,0 +1,9 @@
+# The sites this project's sandbox may reach. This file replaces ~/.config/agentbox/allowlist.txt
+# for this project, so `agentbox init` copied that file's entries to the end of this one.
+# Edits apply when the sandbox starts; while it runs, `agentbox restart-proxy` applies them.
+#
+# example.com          exactly example.com (ports 80 and 443)
+# .example.com         example.com and all its subdomains (ports 80 and 443)
+# 192.168.1.10:4000    exactly that host and port, also on the LAN or this machine
+#
+# .crates.io

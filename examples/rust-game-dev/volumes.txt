@@ -1,0 +1,4 @@
+# Persistent volumes for this project, named agentbox-<project>-<name>.
+# Crate download cache and build output: fast, and separate from the host's build.
+cargo:/home/dev/.cargo
+target:/home/dev/target

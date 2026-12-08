@@ -1,0 +1,12 @@
+# A custom image for this project. To use it, rename this file to Containerfile and run
+# `agentbox build` in the project folder; a running sandbox moves to the new image after
+# `agentbox down`. The build reaches the internet directly, not through the proxy.
+ARG BASE=localhost/agentbox-base
+FROM $BASE
+
+# Install system packages as root, then switch back to the sandbox's user:
+# USER root
+# RUN apt-get update \
+#     && apt-get install -y --no-install-recommends postgresql-client \
+#     && rm -rf /var/lib/apt/lists/*
+# USER dev
